@@ -1,0 +1,471 @@
+"""#2679: the start hook rewrites the lines it owns in `CLAUDE_ENV_FILE` instead of appending them.
+
+After any number of starts the file holds one record per hook-owned name, carrying the newest
+value, and every byte the hook did not write is kept unchanged and in order.
+"""
+import builtins
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import shlex
+import stat
+import subprocess
+import sys
+import tempfile
+
+import pytest
+
+_PLUGIN = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+_HOOK_PATH = os.path.join(_PLUGIN, "hooks", "session_start.py")
+_LIB = os.path.join(_PLUGIN, "lib")
+sys.path.insert(0, _LIB)
+
+import cloud_pass  # noqa: E402
+import host_model  # noqa: E402
+
+HOST = host_model.HOST_MODEL_ENV
+TRANSCRIPT = host_model.TRANSCRIPT_ENV
+FROM = host_model.TRANSCRIPT_FROM_ENV
+PASS = cloud_pass.PASS_ENV
+MARKER = cloud_pass.PASS_MARKER_ENV
+COPY = cloud_pass.START_COPY_ENV
+# the five names one cloud start with no pass writes
+FIVE = (HOST, TRANSCRIPT, FROM, PASS, COPY)
+SESSION = "session-2679"
+MODEL = "claude-opus-5"
+
+
+@pytest.fixture(autouse=True)
+def _isolate(tmp_path, monkeypatch):
+    """The hook runs the real reaper and reads the reviewer sign-in: never the owner's."""
+    home = tmp_path / "isolated-home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "isolated-config"))
+    for name in ("CODEX_HOME", "CLAUDE_CODE_REMOTE", "SUPERHEROES_REVIEWER_PASS", "CLAUDE_ENV_FILE"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def _load_hook(module_name="session_start_env_file_2679"):
+    spec = importlib.util.spec_from_file_location(module_name, _HOOK_PATH)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _stdin(monkeypatch, payload):
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+
+
+def _payload(tmp_path, transcript):
+    return {"source": "startup", "cwd": str(tmp_path), "session_id": SESSION, "model": MODEL,
+            "transcript_path": str(transcript)}
+
+
+def _start(mod, monkeypatch, payload, recorder=False):
+    """One `main()` of the loaded hook; with `recorder` a fresh start-copy recorder, as a cloud
+    script start installs, so the start copy is written too."""
+    if recorder:
+        mod._RECORDER = {"roots": [], "parts": {}, "stopped": False}
+    _stdin(monkeypatch, payload)
+    assert mod.main() == 0
+
+
+def _lines(path):
+    return path.read_bytes().decode("utf-8", errors="surrogateescape").split("\n")
+
+
+def _records(lines, name):
+    """The lines that begin a record of `name`: `export NAME=...` or the exact `unset NAME`."""
+    return [ln for ln in lines if ln.startswith("export %s=" % name) or ln == "unset %s" % name]
+
+
+def _export(name, value):
+    return "export %s=%s" % (name, shlex.quote(value))
+
+
+def _sha(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _sourced(env_file, name):
+    done = subprocess.run(
+        ["/bin/sh", "-c", '. %s; printf %%s "$%s"' % (shlex.quote(str(env_file)), name)],
+        capture_output=True, text=True, timeout=60, env={"PATH": os.environ.get("PATH", "")})
+    assert done.returncode == 0, done.stderr
+    return done.stdout
+
+
+def _no_tmp(folder):
+    return [p.name for p in folder.iterdir() if p.name.endswith(".tmp")] == []
+
+
+@pytest.fixture
+def cloud_mod(monkeypatch):
+    """A loaded hook in a cloud session (so the unset is written) that holds no pass."""
+    monkeypatch.setenv("CLAUDE_CODE_REMOTE", "true")
+    return _load_hook()
+
+
+# --- 1. bounded after 200 starts (all three writers) ----------------------------------------
+
+def test_the_file_stays_one_start_long_after_200_starts(tmp_path, monkeypatch, cloud_mod):
+    env_file = tmp_path / "env.sh"
+    transcript = tmp_path / "transcript.jsonl"
+    transcript.write_text('{"a":1}\n', encoding="utf-8")
+    monkeypatch.setenv("CLAUDE_ENV_FILE", str(env_file))
+    payload = _payload(tmp_path, transcript)
+
+    _start(cloud_mod, monkeypatch, payload, recorder=True)
+    one_start = env_file.read_bytes()
+    for _ in range(199):
+        _start(cloud_mod, monkeypatch, payload, recorder=True)
+
+    final = env_file.read_bytes()
+    assert len(final) == len(one_start)
+    lines = _lines(env_file)
+    expected = {HOST: _export(HOST, MODEL), TRANSCRIPT: _export(TRANSCRIPT, str(transcript)),
+                FROM: _export(FROM, str(transcript.stat().st_size)), PASS: "unset %s" % PASS}
+    for name, line in expected.items():
+        assert _records(lines, name) == [line], name
+    copies = _records(lines, COPY)
+    assert len(copies) == 1
+    record = json.loads(shlex.split(copies[0][len("export %s=" % COPY):])[0])
+    assert record["session"] == SESSION
+    assert _records(lines, MARKER) == []
+
+
+# --- 2. a changed value ----------------------------------------------------------------------
+
+def test_a_changed_transcript_path_leaves_only_the_newest(tmp_path, monkeypatch):
+    env_file = tmp_path / "env.sh"
+    monkeypatch.setenv("CLAUDE_ENV_FILE", str(env_file))
+    first, second = tmp_path / "first.jsonl", tmp_path / "second.jsonl"
+    mod = _load_hook()
+    _start(mod, monkeypatch, _payload(tmp_path, first))
+    _start(mod, monkeypatch, _payload(tmp_path, second))
+    lines = _lines(env_file)
+    assert _records(lines, TRANSCRIPT) == [_export(TRANSCRIPT, str(second))]
+    assert str(first) not in env_file.read_text(encoding="utf-8")
+
+
+# --- 3. foreign lines survive ----------------------------------------------------------------
+
+def test_foreign_lines_survive_byte_for_byte_and_in_order(tmp_path, monkeypatch):
+    env_file = tmp_path / "env.sh"
+    foreign = ["export OTHER=1", "# note", "alias x=y", "export TAIL='a b'"]
+    seed = [foreign[0], _export(HOST, "old"), foreign[1], _export(TRANSCRIPT, "/old/t.jsonl"),
+            foreign[2], "unset %s" % PASS, _export(FROM, "7"), foreign[3]]
+    env_file.write_text("\n".join(seed) + "\n", encoding="utf-8")
+    monkeypatch.setenv("CLAUDE_ENV_FILE", str(env_file))
+    _start(_load_hook(), monkeypatch, _payload(tmp_path, tmp_path / "t.jsonl"))
+    lines = _lines(env_file)
+    assert [ln for ln in lines if ln in foreign] == foreign
+    assert lines[:2] == [foreign[0], foreign[1]]
+    assert _records(lines, HOST) == [_export(HOST, MODEL)]
+    # the pass line is not written by a start outside a cloud session, so its last copy stays
+    assert _records(lines, PASS) == ["unset %s" % PASS]
+
+
+# --- 4 and 6. a pre-grown file shrinks to one record per name; the result sources ------------
+
+def _block(i):
+    copy = json.dumps({"schema": 1, "session": "old-%d" % i}, sort_keys=True, separators=(",", ":"))
+    return [_export(HOST, "model-%d" % i), _export(TRANSCRIPT, "/old/%d.jsonl" % i),
+            _export(FROM, str(i)), "unset %s" % PASS, _export(MARKER, _sha("pass-%d" % i)),
+            _export(COPY, copy)]
+
+
+def _grown_start(tmp_path, monkeypatch, cloud_mod):
+    env_file = tmp_path / "env.sh"
+    seed = [line for i in range(300) for line in _block(i)]
+    env_file.write_text("\n".join(seed) + "\n", encoding="utf-8")
+    assert env_file.stat().st_size > 30000
+    monkeypatch.setenv("CLAUDE_ENV_FILE", str(env_file))
+    # keep the start copy independent of whatever other tests have imported from the plugin
+    monkeypatch.setattr(cloud_mod, "_unattributed", lambda *args: [])
+    transcript = tmp_path / "transcript.jsonl"
+    transcript.write_text("{}\n", encoding="utf-8")
+    _start(cloud_mod, monkeypatch, _payload(tmp_path, transcript), recorder=True)
+    return env_file, transcript
+
+
+def test_300_pre_grown_blocks_shrink_to_one_record_per_name(tmp_path, monkeypatch, cloud_mod):
+    env_file, transcript = _grown_start(tmp_path, monkeypatch, cloud_mod)
+    assert env_file.stat().st_size < 2048
+    lines = _lines(env_file)
+    assert _records(lines, HOST) == [_export(HOST, MODEL)]
+    assert _records(lines, TRANSCRIPT) == [_export(TRANSCRIPT, str(transcript))]
+    assert _records(lines, FROM) == [_export(FROM, str(transcript.stat().st_size))]
+    assert _records(lines, PASS) == ["unset %s" % PASS]
+    copies = _records(lines, COPY)
+    assert len(copies) == 1
+    assert json.loads(shlex.split(copies[0][len("export %s=" % COPY):])[0])["session"] == SESSION
+    # this start places no pass, so it does not write the marker: the last block's copy stays
+    assert _records(lines, MARKER) == [_export(MARKER, _sha("pass-299"))]
+
+
+def test_the_shrunk_file_sources_to_the_newest_values(tmp_path, monkeypatch, cloud_mod):
+    env_file, transcript = _grown_start(tmp_path, monkeypatch, cloud_mod)
+    assert _sourced(env_file, HOST) == MODEL
+    assert _sourced(env_file, TRANSCRIPT) == str(transcript)
+    assert _sourced(env_file, MARKER) == _sha("pass-299")
+
+
+# --- 5. a name this start does not write keeps its last value --------------------------------
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_a_marker_not_written_this_start_keeps_only_its_newest(tmp_path, monkeypatch, remote):
+    env_file = tmp_path / "env.sh"
+    older, newer = _export(MARKER, _sha("older")), _export(MARKER, _sha("newer"))
+    env_file.write_text("%s\n# between\n%s\n" % (older, newer), encoding="utf-8")
+    monkeypatch.setenv("CLAUDE_ENV_FILE", str(env_file))
+    if remote:
+        monkeypatch.setenv("CLAUDE_CODE_REMOTE", "true")
+    _start(_load_hook(), monkeypatch, _payload(tmp_path, tmp_path / "t.jsonl"))
+    lines = _lines(env_file)
+    assert _records(lines, MARKER) == [newer]
+    assert "# between" in lines
+
+
+# --- 7. failure paths raise nothing, keep the old bytes, leave no temp file ------------------
+
+def _raiser(exc):
+    def raise_it(*args, **kwargs):
+        raise exc
+    return raise_it
+
+
+def _break_open(monkeypatch, target):
+    real_open = builtins.open
+
+    def fake_open(file, mode="r", *args, **kwargs):
+        if isinstance(file, (str, os.PathLike)) and os.fspath(file) == target and "+" in mode:
+            raise PermissionError(13, "denied")
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", fake_open)
+
+
+def _break_mkstemp(monkeypatch, target):
+    monkeypatch.setattr(tempfile, "mkstemp", _raiser(PermissionError(13, "denied")))
+
+
+def _break_replace_denied(monkeypatch, target):
+    monkeypatch.setattr(os, "replace", _raiser(PermissionError(13, "denied")))
+
+
+def _break_replace_oserror(monkeypatch, target):
+    monkeypatch.setattr(os, "replace", _raiser(OSError(5, "io error")))
+
+
+@pytest.mark.parametrize("breaker", [_break_open, _break_mkstemp, _break_replace_denied,
+                                     _break_replace_oserror])
+def test_an_existing_file_that_cannot_be_replaced_keeps_its_bytes(tmp_path, monkeypatch, breaker):
+    # edges 3 and 5: the old file stays exactly as it was and no temp file is left behind
+    env_file = tmp_path / "env.sh"
+    original = ("# keep\n%s\n" % _export(HOST, "old")).encode("utf-8")
+    env_file.write_bytes(original)
+    os.chmod(env_file, 0o640)
+    mode = stat.S_IMODE(env_file.stat().st_mode)
+    mod = _load_hook()
+    monkeypatch.setenv("CLAUDE_ENV_FILE", str(env_file))
+    with monkeypatch.context() as broken:
+        breaker(broken, os.path.realpath(env_file))
+        assert mod._rewrite_env_file(str(env_file), [(HOST, _export(HOST, "new"))]) is False
+        _start(mod, monkeypatch, _payload(tmp_path, tmp_path / "t.jsonl"))
+    assert env_file.read_bytes() == original
+    assert stat.S_IMODE(env_file.stat().st_mode) == mode
+    assert _no_tmp(tmp_path)
+
+
+def test_a_missing_folder_is_false_and_creates_nothing(tmp_path, monkeypatch):
+    # edge 2
+    env_file = tmp_path / "no-such-folder" / "env.sh"
+    mod = _load_hook()
+    assert mod._rewrite_env_file(str(env_file), [(HOST, _export(HOST, "x"))]) is False
+    monkeypatch.setenv("CLAUDE_ENV_FILE", str(env_file))
+    _start(mod, monkeypatch, _payload(tmp_path, tmp_path / "t.jsonl"))
+    assert not (tmp_path / "no-such-folder").exists()
+    assert _no_tmp(tmp_path)
+
+
+@pytest.mark.parametrize("kind", ["fifo", "directory"])
+def test_a_target_that_is_not_a_regular_file_is_false_and_never_read(tmp_path, monkeypatch, kind):
+    # edge 4: opening a FIFO for reading would block, so the hook must not open it at all
+    target = tmp_path / "env-target"
+    if kind == "fifo":
+        os.mkfifo(str(target))
+    else:
+        target.mkdir()
+    opened = []
+    real_open = builtins.open
+
+    def spy_open(file, *args, **kwargs):
+        opened.append(file)
+        return real_open(file, *args, **kwargs)
+
+    mod = _load_hook()
+    monkeypatch.setenv("CLAUDE_ENV_FILE", str(target))
+    with monkeypatch.context() as spying:
+        spying.setattr(builtins, "open", spy_open)
+        assert mod._rewrite_env_file(str(target), [(HOST, _export(HOST, "x"))]) is False
+        _start(mod, monkeypatch, _payload(tmp_path, tmp_path / "t.jsonl"))
+    named = [p for p in opened if isinstance(p, (str, os.PathLike))]
+    assert [p for p in named if os.fspath(p) == str(target)] == []
+    if kind == "fifo":
+        assert stat.S_ISFIFO(target.lstat().st_mode)
+    else:
+        assert list(target.iterdir()) == []
+    assert _no_tmp(tmp_path)
+
+
+def test_a_missing_file_is_created_holding_only_the_new_records(tmp_path):
+    # edge 1
+    env_file = tmp_path / "env.sh"
+    records = [(HOST, _export(HOST, "m")), (PASS, "unset %s" % PASS)]
+    assert _load_hook()._rewrite_env_file(str(env_file), records) is True
+    assert env_file.read_bytes() == ("%s\nunset %s\n" % (_export(HOST, "m"), PASS)).encode("utf-8")
+    assert stat.S_IMODE(env_file.stat().st_mode) & 0o600 == 0o600
+    assert _no_tmp(tmp_path)
+
+
+def test_the_mode_of_an_existing_file_is_kept_and_a_symlink_is_followed(tmp_path):
+    real = tmp_path / "real.sh"
+    real.write_text("# x\n", encoding="utf-8")
+    os.chmod(real, 0o604)
+    link = tmp_path / "link.sh"
+    os.symlink(str(real), str(link))
+    assert _load_hook()._rewrite_env_file(str(link), [(HOST, _export(HOST, "m"))]) is True
+    assert link.is_symlink() and not real.is_symlink()
+    assert stat.S_IMODE(real.stat().st_mode) == 0o604
+    assert real.read_text(encoding="utf-8") == "# x\n%s\n" % _export(HOST, "m")
+
+
+# --- 8. bytes the hook did not write ---------------------------------------------------------
+
+def test_invalid_utf8_and_carriage_returns_in_foreign_lines_are_copied_unchanged(tmp_path):
+    env_file = tmp_path / "env.sh"
+    foreign = b"# \xff\xfe bad\r\nexport OTHER=a\rb\n\x00\x80 raw\n"
+    env_file.write_bytes(foreign + _export(HOST, "old").encode("utf-8") + b"\n")
+    assert _load_hook()._rewrite_env_file(str(env_file), [(HOST, _export(HOST, "new"))]) is True
+    assert env_file.read_bytes() == foreign + _export(HOST, "new").encode("utf-8") + b"\n"
+
+
+def test_an_unterminated_final_foreign_line_gets_a_newline_before_the_new_block(tmp_path):
+    env_file = tmp_path / "env.sh"
+    env_file.write_bytes(b"# comment")
+    new = _export(HOST, "after comment")
+    assert _load_hook()._rewrite_env_file(str(env_file), [(HOST, new)]) is True
+    assert env_file.read_bytes() == b"# comment\n" + new.encode("utf-8") + b"\n"
+    assert _sourced(env_file, HOST) == "after comment"
+
+
+def test_an_owned_export_whose_quote_never_closes_is_kept_as_foreign(tmp_path):
+    env_file = tmp_path / "env.sh"
+    seed = ("export %s='never closes\nexport OTHER=1\n" % HOST).encode("utf-8")
+    env_file.write_bytes(seed)
+    new = _export(HOST, "new")
+    assert _load_hook()._rewrite_env_file(str(env_file), [(HOST, new)]) is True
+    assert env_file.read_bytes() == seed + new.encode("utf-8") + b"\n"
+
+
+def test_forms_the_hook_does_not_write_are_foreign(tmp_path):
+    env_file = tmp_path / "env.sh"
+    near = ["unset %s " % PASS, "unset %s" % MARKER, "export %s=x" % PASS, "  export %s=x" % HOST,
+            "export %s_X=1" % HOST, "export %s=a b" % TRANSCRIPT, "unset %s # c" % PASS,
+            "export %s" % FROM]
+    seed = ("\n".join(near) + "\n").encode("utf-8")
+    env_file.write_bytes(seed)
+    records = [(HOST, _export(HOST, "n")), (PASS, "unset %s" % PASS)]
+    assert _load_hook()._rewrite_env_file(str(env_file), records) is True
+    assert env_file.read_bytes() == seed + ("%s\nunset %s\n" % (_export(HOST, "n"), PASS)).encode()
+
+
+def test_an_unencodable_record_is_false_and_the_file_is_unchanged(tmp_path):
+    env_file = tmp_path / "env.sh"
+    env_file.write_bytes(b"# keep\n")
+    bad = "export %s=%s" % (HOST, chr(0xDCFF))
+    assert _load_hook()._rewrite_env_file(str(env_file), [(HOST, bad)]) is False
+    assert env_file.read_bytes() == b"# keep\n"
+    assert _no_tmp(tmp_path)
+
+
+def test_only_the_three_host_model_names_are_owned_when_cloud_pass_cannot_be_imported(
+        tmp_path, monkeypatch):
+    env_file = tmp_path / "env.sh"
+    seed = "%s\n%s\n" % ("unset %s" % PASS, _export(COPY, "{}"))
+    env_file.write_text(seed + _export(HOST, "old") + "\n", encoding="utf-8")
+    mod = _load_hook()
+    with monkeypatch.context() as no_pass:
+        no_pass.setitem(sys.modules, "cloud_pass", None)
+        assert mod._rewrite_env_file(str(env_file), [(HOST, _export(HOST, "new"))]) is True
+    assert env_file.read_text(encoding="utf-8") == seed + _export(HOST, "new") + "\n"
+
+
+# --- 9. a multi-line quoted value is one record ----------------------------------------------
+
+def test_a_multi_line_quoted_value_is_one_record_and_is_replaced(tmp_path):
+    env_file = tmp_path / "env.sh"
+    multi = _export(HOST, "line one\nline two\nline three")
+    assert multi.count("\n") == 2
+    env_file.write_text("export OTHER=1\n%s\n# after\n" % multi, encoding="utf-8")
+    new = _export(HOST, "new")
+    assert _load_hook()._rewrite_env_file(str(env_file), [(HOST, new)]) is True
+    assert env_file.read_text(encoding="utf-8") == "export OTHER=1\n# after\n%s\n" % new
+
+
+def test_a_multi_line_record_of_a_name_not_written_is_kept_whole_as_the_last_copy(tmp_path):
+    env_file = tmp_path / "env.sh"
+    older = _export(MARKER, "older\nvalue")
+    newer = _export(MARKER, "newer\nvalue")
+    env_file.write_text("%s\n# between\n%s\n" % (older, newer), encoding="utf-8")
+    assert _load_hook()._rewrite_env_file(str(env_file), [(HOST, _export(HOST, "h"))]) is True
+    assert env_file.read_text(encoding="utf-8") == "# between\n%s\n%s\n" % (newer, _export(HOST, "h"))
+    assert _sourced(env_file, MARKER) == "newer\nvalue"
+
+
+# --- 10. the real hook in a cloud subprocess, on a reused file -------------------------------
+
+def _real_world(tmp_path):
+    home, codex, repo = tmp_path / "home", tmp_path / "codex", tmp_path / "repo"
+    for path in (home, codex, repo):
+        path.mkdir()
+    base = {"PATH": os.environ.get("PATH", ""), "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1"}
+    subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True, env=base)
+    env_file = tmp_path / "claude-env"
+    env_file.write_text("")
+    env = dict(base, HOME=str(home), CODEX_HOME=str(codex), CLAUDE_CONFIG_DIR=str(home / "cfg"),
+               CLAUDE_ENV_FILE=str(env_file), PYTHONDONTWRITEBYTECODE="1",
+               CLAUDE_CODE_REMOTE="true")
+    link = tmp_path / "plugin-link"
+    os.symlink(_PLUGIN, str(link))
+    return env_file, env, repo, link
+
+
+def _run_real(tmp_path, env, repo, link):
+    payload = {"source": "startup", "cwd": str(repo), "session_id": SESSION,
+               "transcript_path": str(tmp_path / "transcript.jsonl")}
+    done = subprocess.run([sys.executable, "-B", str(link / "hooks" / "session_start.py")],
+                          input=json.dumps(payload), cwd=str(repo), env=env, capture_output=True,
+                          text=True, timeout=120)
+    assert done.returncode == 0, done.stderr
+
+
+def test_the_real_cloud_hook_reuses_one_file_across_three_runs(tmp_path):
+    env_file, env, repo, link = _real_world(tmp_path)
+    _run_real(tmp_path, env, repo, link)
+    after_first = env_file.stat().st_size
+    _run_real(tmp_path, env, repo, link)
+    _run_real(tmp_path, env, repo, link)
+    assert env_file.stat().st_size == after_first
+    lines = _lines(env_file)
+    for name in FIVE:
+        assert len(_records(lines, name)) == 1, name
+    assert _records(lines, MARKER) == []
+    copy = _records(lines, COPY)[0]
+    record = json.loads(shlex.split(copy[len("export %s=" % COPY):])[0])
+    assert record["session"] == SESSION
