@@ -276,12 +276,6 @@ def _start(monkeypatch, env_file, payload):
     assert mod.main() == 0
 
 
-def _record_lines(env_file):
-    """The env file's record lines, without the marker comments of the hook's blocks (#2679)."""
-    return [ln for ln in env_file.read_text(encoding="utf-8").splitlines()
-            if not ln.startswith("# superheroes session start:")]
-
-
 def _sourced(env_file):
     script = ". %s; printf '%%s\\n%%s\\n%%s' \"$SUPERHEROES_HOST_MODEL\" " \
              "\"$SUPERHEROES_SESSION_TRANSCRIPT\" \"$SUPERHEROES_SESSION_TRANSCRIPT_FROM\"" \
@@ -296,7 +290,7 @@ def test_hook_exports_the_transcript_path_and_start_offset(tmp_path, monkeypatch
     env_file = tmp_path / "env.sh"
     env_file.write_text("", encoding="utf-8")
     _start(monkeypatch, env_file, {"transcript_path": transcript})
-    assert _record_lines(env_file) == [
+    assert env_file.read_text(encoding="utf-8").splitlines() == [
         "export SUPERHEROES_HOST_MODEL=''",
         "export SUPERHEROES_SESSION_TRANSCRIPT=%s" % shlex.quote(transcript),
         "export SUPERHEROES_SESSION_TRANSCRIPT_FROM=%d" % os.path.getsize(transcript),
@@ -310,7 +304,7 @@ def test_hook_exports_empty_transcript_lines_for_a_missing_or_relative_path(tmp_
     for payload in ({}, {"transcript_path": "rel/t.jsonl"}, {"transcript_path": 7}):
         env_file = tmp_path / ("env-%d.sh" % id(payload))
         _start(monkeypatch, env_file, payload)
-        assert _record_lines(env_file)[1:] == [
+        assert env_file.read_text(encoding="utf-8").splitlines()[1:] == [
             "export SUPERHEROES_SESSION_TRANSCRIPT=''",
             "export SUPERHEROES_SESSION_TRANSCRIPT_FROM=''",
         ]
@@ -321,7 +315,7 @@ def test_hook_exports_start_zero_for_a_transcript_not_written_yet(tmp_path, monk
     fresh = str(tmp_path / "fresh.jsonl")
     env_file = tmp_path / "env.sh"
     _start(monkeypatch, env_file, {"transcript_path": fresh})
-    assert _record_lines(env_file)[1:] == [
+    assert env_file.read_text(encoding="utf-8").splitlines()[1:] == [
         "export SUPERHEROES_SESSION_TRANSCRIPT=%s" % shlex.quote(fresh),
         "export SUPERHEROES_SESSION_TRANSCRIPT_FROM=0",
     ]
