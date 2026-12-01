@@ -547,6 +547,48 @@ def test_the_first_read_skips_quoted_delimiters_here_strings_and_shifts(tmp_path
         ["unset %s" % PASS], foreign, [_export(HOST, "new")])
 
 
+def test_the_first_read_protects_attached_here_documents_and_spaced_shifts(tmp_path):
+    # `cat<<EOF` is a here-document though it touches its command, and `$((1 << 2))` or
+    # `(( n <<= 1 ))` is arithmetic though its `<<` stands apart; record-shaped body lines stay
+    env_file = tmp_path / "env.sh"
+    foreign = ["cat<<EOF >/dev/null", "unset %s" % PASS, _export(HOST, "in-the-body"), "EOF",
+               "N=$((1 << 2))", "n=1", "(( n <<= 1 ))", "export AFTER=1"]
+    stale = [_export(HOST, "stale"), "unset %s" % PASS]
+    env_file.write_text("\n".join(foreign + stale) + "\n", encoding="utf-8")
+    records = [(HOST, _export(HOST, "new")), (PASS, "unset %s" % PASS)]
+    assert _load_hook()._rewrite_env_file(str(env_file), records) is True
+    assert env_file.read_text(encoding="utf-8") == _blocked(
+        ["unset %s" % PASS], foreign, [_export(HOST, "new")])
+
+
+def test_a_block_record_this_start_cannot_name_is_kept_in_its_block(tmp_path, monkeypatch):
+    # when the cloud helper cannot be imported, the blocks' cloud records (the pass unset among
+    # them) are kept as they were, each in the block its verb belongs to
+    env_file = tmp_path / "env.sh"
+    hook = _load_hook()
+    copy = _export(COPY, json.dumps({"session": SESSION}))
+    records = [(HOST, _export(HOST, "first")), (PASS, "unset %s" % PASS),
+               (MARKER, _export(MARKER, "m")), (COPY, copy)]
+    assert hook._rewrite_env_file(str(env_file), records) is True
+    with monkeypatch.context() as no_pass:
+        no_pass.setitem(sys.modules, "cloud_pass", None)
+        assert hook._rewrite_env_file(str(env_file), [(HOST, _export(HOST, "second"))]) is True
+    assert env_file.read_text(encoding="utf-8") == _blocked(
+        ["unset %s" % PASS], [], [_export(HOST, "second"), _export(MARKER, "m"), copy])
+
+
+def test_marker_text_around_foreign_data_is_not_taken_for_a_block(tmp_path):
+    # a pair of marker lines with anything but records between them is someone else's text
+    env_file = tmp_path / "env.sh"
+    hook = _load_hook()
+    begin, end = (m.decode() for m in hook._EXPORT_BLOCK)
+    foreign = ["export DOC='", begin, "free text, not a record", end, "'"]
+    env_file.write_text("\n".join(foreign) + "\n", encoding="utf-8")
+    assert hook._rewrite_env_file(str(env_file), [(HOST, _export(HOST, "new"))]) is True
+    assert env_file.read_text(encoding="utf-8") == _blocked([], foreign, [_export(HOST, "new")])
+    assert _sourced(env_file, "DOC") == "\n%s\nfree text, not a record\n%s\n" % (begin, end)
+
+
 def test_a_hash_after_an_escaped_space_is_not_a_comment(tmp_path):
     # `\ #tag` keeps the hash inside the word, so the quote after it opens a real string that the
     # next line closes; the stale record after that assignment is still taken out

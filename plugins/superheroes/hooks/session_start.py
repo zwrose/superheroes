@@ -225,6 +225,7 @@ def _statement_spans(lines):
     spans, start = [], 0
     single = double = False
     pending = []
+    arithmetic = 0
     index = 0
     while index < len(lines):
         text = lines[index].decode("utf-8", errors="surrogateescape")
@@ -248,13 +249,24 @@ def _statement_spans(lines):
                 double = True
             elif ch == "#" and boundary:
                 break
+            elif ch in "$(" and text.startswith("((", pos + (ch == "$")):
+                # `$((` or `((` opens arithmetic, where `<<` is a shift
+                arithmetic += 1
+                pos += 2 + (ch == "$")
+                boundary = True
+                continue
+            elif ch == ")" and arithmetic and text.startswith("))", pos):
+                arithmetic -= 1
+                pos += 2
+                boundary = True
+                continue
             elif ch == "<" and text.startswith("<<<", pos):
                 # a here-string, not a here-document
                 pos += 3
                 boundary = False
                 continue
-            elif ch == "<" and boundary:
-                # a here-document operator starts a word; `$((1<<2))` is a shift, not one
+            elif ch == "<" and not arithmetic:
+                # outside arithmetic `<<` is a here-document, attached to its command or not
                 found = _heredoc_delimiter(text, pos)
                 if found is not None:
                     pending.append(found[:2])
@@ -303,16 +315,31 @@ def _owned_line(text, owned):
     return None
 
 
+def _record_name(raw):
+    """The name a block line (bytes) sets or unsets: `unset NAME` or `export NAME=...`, else None."""
+    text = raw.decode("utf-8", errors="surrogateescape")
+    if text.startswith("unset ") and " " not in text[len("unset "):]:
+        return text[len("unset "):] or None
+    if text.startswith("export ") and "=" in text:
+        name = text[len("export "):text.index("=")]
+        return name if name and " " not in name else None
+    return None
+
+
 def _take_block(lines, markers):
     """(the lines between the first complete pair of `markers`, `lines` without that block), or
-    (None, `lines`) when the file holds no such block."""
+    (None, `lines`) when the file holds no such block. A pair whose inner lines are not all
+    records (marker text inside someone else's data) is not a block, and nothing is taken out."""
     begin_marker, end_marker = markers
     try:
         begin = lines.index(begin_marker)
         end = lines.index(end_marker, begin + 1)
     except ValueError:
         return None, lines
-    return lines[begin + 1:end], lines[:begin] + lines[end + 1:]
+    inner = lines[begin + 1:end]
+    if any(_record_name(raw) is None for raw in inner):
+        return None, lines
+    return inner, lines[:begin] + lines[end + 1:]
 
 
 def _rewrite_env_file(env_file, records):
@@ -356,9 +383,10 @@ def _rewrite_env_file(env_file, records):
         export_block, outside = _take_block(outside, _EXPORT_BLOCK)
         current = {}
         if unset_block is not None or export_block is not None:
-            # the blocks hold this hook's records; every line outside them is left as it is
+            # the blocks hold this hook's records, every one kept by its own verb, owned now or not
+            # (a name this start cannot read stays as it was); every line outside them is left
             for raw in (unset_block or []) + (export_block or []):
-                name = _owned_line(raw.decode("utf-8", errors="surrogateescape"), owned)
+                name = _record_name(raw)
                 if name is not None:
                     current[name] = raw
             kept = outside
@@ -378,9 +406,10 @@ def _rewrite_env_file(env_file, records):
                 else:
                     current[name] = outside[start]
         current.update(new_lines)
-        unsets = [name for name in current if owned.get(name) == "unset"]
-        exports = [name for name in owned if owned[name] != "unset" and name in current]
-        exports += [name for name in current if name not in owned and name not in exports]
+        unset_names = {name for name in current if current[name].startswith(b"unset ")}
+        unsets = [name for name in current if name in unset_names]
+        exports = [name for name in owned if name in current and name not in unset_names]
+        exports += [name for name in current if name not in exports and name not in unset_names]
 
         def block(markers, names):
             if not names:
