@@ -327,7 +327,7 @@ def test_a_missing_file_is_created_holding_only_the_new_records(tmp_path):
     env_file = tmp_path / "env.sh"
     records = [(HOST, _export(HOST, "m")), (PASS, "unset %s" % PASS)]
     assert _load_hook()._rewrite_env_file(str(env_file), records) is True
-    assert env_file.read_bytes() == ("%s\nunset %s\n" % (_export(HOST, "m"), PASS)).encode("utf-8")
+    assert env_file.read_bytes() == ("unset %s\n%s\n" % (PASS, _export(HOST, "m"))).encode("utf-8")
     assert stat.S_IMODE(env_file.stat().st_mode) & 0o600 == 0o600
     assert _no_tmp(tmp_path)
 
@@ -381,7 +381,8 @@ def test_forms_the_hook_does_not_write_are_foreign(tmp_path):
     env_file.write_bytes(seed)
     records = [(HOST, _export(HOST, "n")), (PASS, "unset %s" % PASS)]
     assert _load_hook()._rewrite_env_file(str(env_file), records) is True
-    assert env_file.read_bytes() == seed + ("%s\nunset %s\n" % (_export(HOST, "n"), PASS)).encode()
+    assert env_file.read_bytes() == (("unset %s\n" % PASS).encode() + seed
+                                     + ("%s\n" % _export(HOST, "n")).encode())
 
 
 def test_an_owned_export_chained_to_a_second_statement_is_kept_whole(tmp_path):
@@ -396,7 +397,8 @@ def test_an_owned_export_chained_to_a_second_statement_is_kept_whole(tmp_path):
     env_file.write_bytes(seed)
     records = [(HOST, _export(HOST, "new")), (PASS, "unset %s" % PASS)]
     assert _load_hook()._rewrite_env_file(str(env_file), records) is True
-    assert env_file.read_bytes() == seed + ("%s\nunset %s\n" % (_export(HOST, "new"), PASS)).encode()
+    assert env_file.read_bytes() == (("unset %s\n" % PASS).encode() + seed
+                                     + ("%s\n" % _export(HOST, "new")).encode())
     assert _sourced(env_file, "KEPT") == "one"
     assert _sourced(env_file, "KEPT3") == "three"
     assert _sourced(env_file, "KEPT4") == "four"
@@ -414,7 +416,7 @@ def test_a_record_shaped_line_inside_a_foreign_quoted_value_is_part_of_that_valu
     records = [(HOST, _export(HOST, "new")), (PASS, "unset %s" % PASS)]
     assert _load_hook()._rewrite_env_file(str(env_file), records) is True
     assert env_file.read_text(encoding="utf-8") == (
-        real_marker + "\n" + foreign + "%s\nunset %s\n" % (_export(HOST, "new"), PASS))
+        "unset %s\n" % PASS + real_marker + "\n" + foreign + "%s\n" % _export(HOST, "new"))
     assert _sourced(env_file, MARKER) == "real-marker"
     assert _sourced(env_file, "OTHER") == "first\n%s\nunset %s\nlast" % (
         _export(MARKER, "example"), PASS)
@@ -438,20 +440,64 @@ def test_an_unclosed_quote_before_a_large_suffix_is_read_in_one_pass(tmp_path, m
     with monkeypatch.context() as counting:
         counting.setattr(mod.shlex, "split", counting_split)
         assert mod._rewrite_env_file(str(env_file), [(HOST, _export(HOST, "new"))]) is True
-    assert len(calls) <= 1
-    assert env_file.read_text(encoding="utf-8") == seed + _export(HOST, "new") + "\n"
+    # no lexer runs on the open span, and the records after it are still found and compacted
+    assert calls == []
+    assert env_file.read_text(encoding="utf-8") == (
+        "export %s='torn\n" % COPY + _export(HOST, "new") + "\n")
 
 
-def test_a_new_unset_keeps_the_place_of_the_first_one(tmp_path):
-    # the unset must still run before every statement that followed it, so the replacement takes
-    # the first unset's place instead of moving after those statements
+def test_a_new_unset_goes_first_so_every_statement_runs_after_it(tmp_path):
+    # the unset must run before every statement that followed any earlier unset, so it goes to the
+    # top of the file instead of after those statements
     env_file = tmp_path / "env.sh"
-    env_file.write_text("unset %s\nexport HELPER=reads-env\nunset %s\n# tail\n" % (PASS, PASS),
-                        encoding="utf-8")
+    env_file.write_text("export BEFORE=1\nunset %s\nexport HELPER=reads-env\nunset %s\n# tail\n"
+                        % (PASS, PASS), encoding="utf-8")
     records = [(PASS, "unset %s" % PASS), (MARKER, _export(MARKER, "m"))]
     assert _load_hook()._rewrite_env_file(str(env_file), records) is True
     assert env_file.read_text(encoding="utf-8") == (
-        "unset %s\nexport HELPER=reads-env\n# tail\n%s\n" % (PASS, _export(MARKER, "m")))
+        "unset %s\nexport BEFORE=1\nexport HELPER=reads-env\n# tail\n%s\n"
+        % (PASS, _export(MARKER, "m")))
+
+
+def test_a_rewrite_that_does_not_write_the_unset_keeps_the_first_one(tmp_path):
+    # the host-model write runs before the scrub: it must not drop the earliest unset and keep a
+    # later one, which would let the statements between them see the pass
+    env_file = tmp_path / "env.sh"
+    env_file.write_text("unset %s\nexport HELPER=reads-env\nunset %s\n" % (PASS, PASS),
+                        encoding="utf-8")
+    assert _load_hook()._rewrite_env_file(str(env_file), [(HOST, _export(HOST, "h"))]) is True
+    assert env_file.read_text(encoding="utf-8") == (
+        "unset %s\nexport HELPER=reads-env\n%s\n" % (PASS, _export(HOST, "h")))
+
+
+def test_a_here_document_body_is_opaque_and_later_records_are_compacted(tmp_path):
+    # an apostrophe in a here-document body is data; a body line shaped like the hook's unset is
+    # data too, so it is neither dropped nor taken for the effective unset
+    env_file = tmp_path / "env.sh"
+    heredoc = ": <<'NOTE'\nIt's a note\nunset %s\nNOTE\n: <<-EOF\n\tdon't\n\tEOF\n" % PASS
+    stale = "".join("%s\n" % _export(HOST, "old%d" % i) for i in range(5))
+    env_file.write_text(heredoc + stale, encoding="utf-8")
+    hook = _load_hook()
+    records = [(HOST, _export(HOST, "new")), (PASS, "unset %s" % PASS)]
+    for _ in range(2):
+        assert hook._rewrite_env_file(str(env_file), records) is True
+    assert env_file.read_text(encoding="utf-8") == (
+        "unset %s\n" % PASS + heredoc + _export(HOST, "new") + "\n")
+    assert _sourced(env_file, HOST) == "new"
+
+
+def test_a_hash_after_an_escaped_space_is_not_a_comment(tmp_path):
+    # `\ #tag` keeps the hash inside the word, so the quote after it opens a real string that the
+    # next line closes; the stale record after that assignment is still compacted
+    env_file = tmp_path / "env.sh"
+    foreign = "export SESSION_HELP=prefix\\ #tag'first\nlast'\n"
+    env_file.write_text(foreign + _export(HOST, "stale") + "\n", encoding="utf-8")
+    hook = _load_hook()
+    for _ in range(2):
+        assert hook._rewrite_env_file(str(env_file), [(HOST, _export(HOST, "new"))]) is True
+    assert env_file.read_text(encoding="utf-8") == foreign + _export(HOST, "new") + "\n"
+    assert _sourced(env_file, "SESSION_HELP") == "prefix #tagfirst\nlast"
+    assert _sourced(env_file, HOST) == "new"
 
 
 def test_a_failed_scrub_says_so_and_the_section_names_the_visible_pass(tmp_path, monkeypatch, capsys):
@@ -465,8 +511,8 @@ def test_a_failed_scrub_says_so_and_the_section_names_the_visible_pass(tmp_path,
     assert "could not scrub pass env" in capsys.readouterr().err
     section = mod._append_reviewer_pass_section("boot", refused, None, scrubbed=False)
     assert "could not be placed (pass-can-renew)" in section
-    assert "still visible to processes in this session" in section
-    assert "still visible" not in mod._append_reviewer_pass_section(
+    assert "may still be visible to processes in this session" in section
+    assert "may still be visible" not in mod._append_reviewer_pass_section(
         "boot", refused, None, scrubbed=True)
     assert env_file.read_bytes() == b"# keep\n"
 

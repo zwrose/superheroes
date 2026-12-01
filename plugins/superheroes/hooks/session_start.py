@@ -172,19 +172,48 @@ def _owned_env_names():
     return owned
 
 
+_WORD_ENDS = " \t;&|()<>"
+
+
+def _heredoc_delimiter(text, pos):
+    """(delimiter, strip_tabs, index after it) for the here-document operator at `text[pos:]`
+    (`<<` or `<<-`, not the `<<<` here-string), or None. Quotes and backslashes in the delimiter
+    word are removed, as the shell does."""
+    if not text.startswith("<<", pos) or text.startswith("<<<", pos):
+        return None
+    pos += 2
+    strip_tabs = text.startswith("-", pos)
+    pos += strip_tabs
+    while pos < len(text) and text[pos] in " \t":
+        pos += 1
+    word = []
+    while pos < len(text) and text[pos] not in _WORD_ENDS:
+        word.append(text[pos])
+        pos += 1
+    delimiter = "".join(ch for ch in word if ch not in "'\"\\")
+    return (delimiter, strip_tabs, pos) if delimiter else None
+
+
 def _statement_spans(lines):
     """(start, end) index pairs of the shell statements the physical `lines` (bytes, no LF) make,
     found in one pass. A statement runs on past a line that ends inside a single- or double-quoted
     string or on an unquoted trailing backslash, so a line inside another statement's quoted value
-    is never read as a statement of its own. A `#` that starts a word outside quotes ends that
-    line's scan. A statement still open at end of file runs to the end. Here-documents are not
-    followed; the hook never writes one."""
+    is never read as a statement of its own; a here-document body runs, unscanned, to its
+    delimiter line. A `#` that starts a word outside quotes ends that line's scan. A statement still
+    open at end of file is a construct this scan cannot follow, so its lines are given back one per
+    span: the hook's own records after it are still found."""
     spans, start = [], 0
     single = double = False
-    for index, raw in enumerate(lines):
-        text = raw.decode("utf-8", errors="surrogateescape")
+    pending = []
+    index = 0
+    while index < len(lines):
+        text = lines[index].decode("utf-8", errors="surrogateescape")
         escaped = False
-        for pos, ch in enumerate(text):
+        boundary = not (single or double)
+        pos = 0
+        while pos < len(text):
+            ch = text[pos]
+            literal = escaped
             if single:
                 single = ch != "'"
             elif escaped:
@@ -197,13 +226,33 @@ def _statement_spans(lines):
                 single = True
             elif ch == '"':
                 double = True
-            elif ch == "#" and (pos == 0 or text[pos - 1] in " \t;&|()"):
+            elif ch == "#" and boundary:
                 break
-        if not (single or double or escaped):
-            spans.append((start, index + 1))
-            start = index + 1
+            elif ch == "<":
+                found = _heredoc_delimiter(text, pos)
+                if found is not None:
+                    pending.append(found[:2])
+                    pos = found[2]
+                    boundary = False
+                    continue
+            # an escaped character, a quote and anything inside quotes never end a word
+            boundary = not (literal or single or double or escaped) and ch in _WORD_ENDS
+            pos += 1
+        index += 1
+        if single or double or escaped:
+            continue
+        while pending and index < len(lines):
+            delimiter, strip_tabs = pending[0]
+            body = lines[index].decode("utf-8", errors="surrogateescape")
+            if (body.lstrip("\t") if strip_tabs else body) == delimiter:
+                pending.pop(0)
+            index += 1
+        if pending:
+            break
+        spans.append((start, index))
+        start = index
     if start < len(lines):
-        spans.append((start, len(lines)))
+        spans.extend((line, line + 1) for line in range(start, len(lines)))
     return spans
 
 
@@ -211,7 +260,7 @@ def _owned_statement(text, owned):
     """The owned name whose record `text` (one whole statement) is, or None. A record is only the
     exact text this hook writes: `unset NAME`, or `export NAME=` followed by `shlex.quote` of its
     value, so a statement carrying anything more (a second command after `;`, a comment) is
-    foreign."""
+    foreign. No lexer runs: the quoted form is undone by hand and quoted again, in linear time."""
     for name, kind in owned.items():
         if kind == "unset":
             if text == "unset " + name:
@@ -220,25 +269,21 @@ def _owned_statement(text, owned):
         prefix = "export %s=" % name
         if not text.startswith(prefix):
             continue
-        try:
-            tokens = shlex.split(text)
-        except ValueError:
-            return None
-        if (len(tokens) == 2 and tokens[0] == "export" and tokens[1].startswith(name + "=")
-                and text == prefix + shlex.quote(tokens[1][len(name) + 1:])):
-            return name
-        return None
+        rest = text[len(prefix):]
+        value = rest
+        if len(rest) >= 2 and rest[0] == "'" and rest[-1] == "'":
+            value = rest[1:-1].replace("'\"'\"'", "'")
+        return name if shlex.quote(value) == rest else None
     return None
 
 
 def _rewrite_env_file(env_file, records):
     """Install `records`, an ordered list of `(name, line)` (the line without its newline), as the
     newest copy of each name in `env_file` (#2679). Every record of a name written now is dropped,
-    only the last record of an owned name not written now is kept, and every byte the hook does not
-    own is kept in place; the new records follow, except that a new `unset` takes the place of the
-    first `unset` of its name, so it still runs before every statement that followed that one. The
-    result is built beside the target and renamed
-    over it, so the file is never left partly written, and there is no append fallback: on any
+    only the last `export` (the first `unset`) of an owned name not written now is kept, and every
+    byte the hook does not own is kept in place; new exports follow, and a new `unset` goes first in
+    the file, so it runs before every other statement. The result is built beside the target and
+    renamed over it, so the file is never left partly written, and there is no append fallback: on any
     failure the old file stays as it was. True when the new file is in place. Never raises.
 
     The host gives each hook its own env file, so this hook is the file's only writer and no lock
@@ -275,22 +320,20 @@ def _rewrite_env_file(env_file, records):
             name = _owned_statement(data.decode("utf-8", errors="surrogateescape"), owned)
             ending = b"" if (unterminated and end == len(lines)) else b"\n"
             entries.append((name, data + ending))
-        last = {name: pos for pos, (name, _data) in enumerate(entries) if name is not None}
-        first_unset = {}
+        # the one record kept for an owned name not written now: an export's last (the value that
+        # won), an unset's first (it ran before everything after it)
+        kept = {}
         for pos, (name, _data) in enumerate(entries):
-            if name in written and owned.get(name) == "unset":
-                first_unset.setdefault(name, pos)
-        placed = {pos: name for name, pos in first_unset.items()}
-        parts = []
-        for pos, (name, data) in enumerate(entries):
-            if name is None or (name not in written and last[name] == pos):
-                parts.append(data)
-            elif pos in placed:
-                parts.extend(line for n, line in new_lines if n == placed[pos])
-        body = b"".join(parts)
+            if name is not None and name not in written:
+                if owned.get(name) != "unset" or name not in kept:
+                    kept[name] = pos
+        unsets = [line for name, line in new_lines if owned.get(name) == "unset"]
+        body = b"".join(data for pos, (name, data) in enumerate(entries)
+                        if name is None or kept.get(name) == pos)
         if body and not body.endswith(b"\n"):
             body += b"\n"
-        out = body + b"".join(line for name, line in new_lines if name not in first_unset)
+        out = (b"".join(unsets) + body
+               + b"".join(line for name, line in new_lines if owned.get(name) != "unset"))
 
         folder, base = os.path.split(target)
         fd, tmp = tempfile.mkstemp(dir=folder, prefix="." + base + ".", suffix=".tmp")
@@ -466,7 +509,8 @@ def _append_reviewer_pass_section(boot, result, raised, scrubbed=True):
     line = ("The reviewer pass could not be placed (%s), so review seats cannot run here until a "
             "fresh pass is pasted into the environment's variables." % reason)
     if raised is None and not scrubbed:
-        line += " The pass is still visible to processes in this session (its variable stayed set)."
+        line += (" The unset for the pass could not be written, so the pass may still be visible to "
+                 "processes in this session.")
     return boot + "\n\n### Reviewer pass\n" + line
 
 
