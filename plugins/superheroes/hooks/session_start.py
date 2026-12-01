@@ -172,6 +172,15 @@ def _owned_env_names():
     return owned
 
 
+# The hook's records sit in two marked blocks, read and written as lines this hook wrote; once they
+# exist, nothing outside them is read as shell. The unset block opens the file, so the unset runs
+# before every other statement; the export block closes it, so its values are the ones left in force.
+_UNSET_BLOCK = (b"# superheroes session start: unsets, rewritten at every start",
+                b"# superheroes session start: end of unsets")
+_EXPORT_BLOCK = (b"# superheroes session start: exports, rewritten at every start",
+                 b"# superheroes session start: end of exports")
+
+
 _WORD_ENDS = " \t;&|()<>"
 
 
@@ -187,21 +196,32 @@ def _heredoc_delimiter(text, pos):
     while pos < len(text) and text[pos] in " \t":
         pos += 1
     word = []
-    while pos < len(text) and text[pos] not in _WORD_ENDS:
-        word.append(text[pos])
+    quote = None
+    while pos < len(text) and (quote or text[pos] not in _WORD_ENDS):
+        ch = text[pos]
+        if quote:
+            if ch == quote:
+                quote = None
+            else:
+                word.append(ch)
+        elif ch in "'\"":
+            quote = ch
+        elif ch != "\\":
+            word.append(ch)
         pos += 1
-    delimiter = "".join(ch for ch in word if ch not in "'\"\\")
+    delimiter = "".join(word)
     return (delimiter, strip_tabs, pos) if delimiter else None
 
 
 def _statement_spans(lines):
     """(start, end) index pairs of the shell statements the physical `lines` (bytes, no LF) make,
-    found in one pass. A statement runs on past a line that ends inside a single- or double-quoted
-    string or on an unquoted trailing backslash, so a line inside another statement's quoted value
-    is never read as a statement of its own; a here-document body runs, unscanned, to its
-    delimiter line. A `#` that starts a word outside quotes ends that line's scan. A statement still
-    open at end of file is a construct this scan cannot follow, so its lines are given back one per
-    span: the hook's own records after it are still found."""
+    found in one pass; used only on a file from an earlier release, before the hook's blocks exist.
+    A statement runs on past a line that ends inside a single- or double-quoted string or on an
+    unquoted trailing backslash, so a line inside another statement's quoted value is never read as
+    a statement of its own; a here-document body runs, unscanned, to its delimiter line. A `#` that
+    starts a word outside quotes ends that line's scan. A statement still open at end of file is a
+    construct this scan cannot follow, so its lines are given back one per span: the old records
+    after it are still taken out."""
     spans, start = [], 0
     single = double = False
     pending = []
@@ -228,7 +248,13 @@ def _statement_spans(lines):
                 double = True
             elif ch == "#" and boundary:
                 break
-            elif ch == "<":
+            elif ch == "<" and text.startswith("<<<", pos):
+                # a here-string, not a here-document
+                pos += 3
+                boundary = False
+                continue
+            elif ch == "<" and boundary:
+                # a here-document operator starts a word; `$((1<<2))` is a shift, not one
                 found = _heredoc_delimiter(text, pos)
                 if found is not None:
                     pending.append(found[:2])
@@ -256,11 +282,11 @@ def _statement_spans(lines):
     return spans
 
 
-def _owned_statement(text, owned):
-    """The owned name whose record `text` (one whole statement) is, or None. A record is only the
-    exact text this hook writes: `unset NAME`, or `export NAME=` followed by `shlex.quote` of its
-    value, so a statement carrying anything more (a second command after `;`, a comment) is
-    foreign. No lexer runs: the quoted form is undone by hand and quoted again, in linear time."""
+def _owned_line(text, owned):
+    """The owned name whose record the one physical line `text` is, or None. A record is only the
+    exact line this hook writes: `unset NAME`, or `export NAME=` followed by `shlex.quote` of its
+    value, so a line carrying anything more (a second command after `;`, a comment) is not one. No
+    lexer runs: the quoted form is undone by hand and quoted again, in linear time."""
     for name, kind in owned.items():
         if kind == "unset":
             if text == "unset " + name:
@@ -277,22 +303,37 @@ def _owned_statement(text, owned):
     return None
 
 
+def _take_block(lines, markers):
+    """(the lines between the first complete pair of `markers`, `lines` without that block), or
+    (None, `lines`) when the file holds no such block."""
+    begin_marker, end_marker = markers
+    try:
+        begin = lines.index(begin_marker)
+        end = lines.index(end_marker, begin + 1)
+    except ValueError:
+        return None, lines
+    return lines[begin + 1:end], lines[:begin] + lines[end + 1:]
+
+
 def _rewrite_env_file(env_file, records):
-    """Install `records`, an ordered list of `(name, line)` (the line without its newline), as the
-    newest copy of each name in `env_file` (#2679). Every record of a name written now is dropped,
-    only the last `export` (the first `unset`) of an owned name not written now is kept, and every
-    byte the hook does not own is kept in place; new exports follow, and a new `unset` goes first in
-    the file, so it runs before every other statement. The result is built beside the target and
-    renamed over it, so the file is never left partly written, and there is no append fallback: on any
-    failure the old file stays as it was. True when the new file is in place. Never raises.
+    """Install `records`, an ordered list of `(name, line)` (one line, without its newline), as the
+    newest copy of each name in `env_file` (#2679). The file holds one unset block first and one
+    export block last, one record per name; a name not written now keeps the record it had. Every
+    line outside the blocks is kept, in order. A file with no block (one an earlier release appended
+    to) is read once as shell statements and its one-line records are taken out wherever they stand,
+    the last export of a name standing as its value. The result is built beside the target and renamed over it, so the file is never
+    left partly written, and there is no append fallback: on any failure the old file stays as it
+    was. True when the new file is in place. Never raises.
 
     The host gives each hook its own env file, so this hook is the file's only writer and no lock
     is taken."""
     tmp = None
     try:
         owned = _owned_env_names()
-        new_lines = [(name, line.encode("utf-8") + b"\n") for name, line in records]
-        written = {name for name, _line in records}
+        new_lines = [(name, line.encode("utf-8")) for name, line in records]
+        if any(b"\n" in line or b"\r" in line for _name, line in new_lines):
+            # the blocks are read line by line; no value this hook writes holds a line break
+            return False
         target = os.path.realpath(env_file)
         try:
             old_stat = os.stat(target)
@@ -309,31 +350,47 @@ def _rewrite_env_file(env_file, records):
 
         lines = old.split(b"\n")
         # the text after the last LF; empty when the file ends with one
-        tail = lines.pop()
-        unterminated = tail != b""
-        if unterminated:
-            lines.append(tail)
-        # (owned name or None, the statement's bytes with its line ending)
-        entries = []
-        for start, end in _statement_spans(lines):
-            data = b"\n".join(lines[start:end])
-            name = _owned_statement(data.decode("utf-8", errors="surrogateescape"), owned)
-            ending = b"" if (unterminated and end == len(lines)) else b"\n"
-            entries.append((name, data + ending))
-        # the one record kept for an owned name not written now: an export's last (the value that
-        # won), an unset's first (it ran before everything after it)
-        kept = {}
-        for pos, (name, _data) in enumerate(entries):
-            if name is not None and name not in written:
-                if owned.get(name) != "unset" or name not in kept:
-                    kept[name] = pos
-        unsets = [line for name, line in new_lines if owned.get(name) == "unset"]
-        body = b"".join(data for pos, (name, data) in enumerate(entries)
-                        if name is None or kept.get(name) == pos)
-        if body and not body.endswith(b"\n"):
-            body += b"\n"
-        out = (b"".join(unsets) + body
-               + b"".join(line for name, line in new_lines if owned.get(name) != "unset"))
+        if lines[-1] == b"":
+            lines.pop()
+        unset_block, outside = _take_block(lines, _UNSET_BLOCK)
+        export_block, outside = _take_block(outside, _EXPORT_BLOCK)
+        current = {}
+        if unset_block is not None or export_block is not None:
+            # the blocks hold this hook's records; every line outside them is left as it is
+            for raw in (unset_block or []) + (export_block or []):
+                name = _owned_line(raw.decode("utf-8", errors="surrogateescape"), owned)
+                if name is not None:
+                    current[name] = raw
+            kept = outside
+        else:
+            # a file from an earlier release: its records are single lines anywhere in the file, and
+            # the last export of a name is the value that was in force
+            # (whole shell statements, so a record-shaped line inside another statement's value
+            # stays part of it; this one-time read is the only place the file is read as shell)
+            kept = []
+            for start, end in _statement_spans(outside):
+                name = None
+                if end == start + 1:
+                    name = _owned_line(outside[start].decode("utf-8", errors="surrogateescape"),
+                                       owned)
+                if name is None:
+                    kept.extend(outside[start:end])
+                else:
+                    current[name] = outside[start]
+        current.update(new_lines)
+        unsets = [name for name in current if owned.get(name) == "unset"]
+        exports = [name for name in owned if owned[name] != "unset" and name in current]
+        exports += [name for name in current if name not in owned and name not in exports]
+
+        def block(markers, names):
+            if not names:
+                return b""
+            return b"".join(line + b"\n" for line in
+                            [markers[0]] + [current[name] for name in names] + [markers[1]])
+
+        # a last line that had no LF gets one, so the export block starts on its own line
+        out = (block(_UNSET_BLOCK, unsets) + b"".join(line + b"\n" for line in kept)
+               + block(_EXPORT_BLOCK, exports))
 
         folder, base = os.path.split(target)
         fd, tmp = tempfile.mkstemp(dir=folder, prefix="." + base + ".", suffix=".tmp")
