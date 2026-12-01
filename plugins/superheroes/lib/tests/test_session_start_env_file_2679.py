@@ -384,6 +384,93 @@ def test_forms_the_hook_does_not_write_are_foreign(tmp_path):
     assert env_file.read_bytes() == seed + ("%s\nunset %s\n" % (_export(HOST, "n"), PASS)).encode()
 
 
+def test_an_owned_export_chained_to_a_second_statement_is_kept_whole(tmp_path):
+    # a `;` (or `&&`) inside the line makes it more than the hook's record: the whole line is kept,
+    # and the second statement still runs when the file is sourced
+    env_file = tmp_path / "env.sh"
+    chained = ["export %s=old;export KEPT=one" % HOST, "export %s=old && export KEPT2=two" % HOST,
+               "unset %s;export KEPT3=three" % PASS,
+               # shlex reads this as two tokens, `export` and `NAME=old;KEPT4=four`
+               "export %s=old;KEPT4=four" % HOST]
+    seed = ("\n".join(chained) + "\n").encode("utf-8")
+    env_file.write_bytes(seed)
+    records = [(HOST, _export(HOST, "new")), (PASS, "unset %s" % PASS)]
+    assert _load_hook()._rewrite_env_file(str(env_file), records) is True
+    assert env_file.read_bytes() == seed + ("%s\nunset %s\n" % (_export(HOST, "new"), PASS)).encode()
+    assert _sourced(env_file, "KEPT") == "one"
+    assert _sourced(env_file, "KEPT3") == "three"
+    assert _sourced(env_file, "KEPT4") == "four"
+    assert _sourced(env_file, HOST) == "new"
+
+
+def test_a_record_shaped_line_inside_a_foreign_quoted_value_is_part_of_that_value(tmp_path):
+    # a statement that spans lines is read whole, so a line inside another variable's value is
+    # never taken for the hook's own record
+    env_file = tmp_path / "env.sh"
+    foreign = ("export OTHER='first\n%s\nunset %s\nlast'\n" % (_export(MARKER, "example"), PASS)
+               + 'export DQ="a\n%s\nb"\n' % _export(HOST, "inside"))
+    real_marker = _export(MARKER, "real-marker")
+    env_file.write_text(real_marker + "\n" + foreign, encoding="utf-8")
+    records = [(HOST, _export(HOST, "new")), (PASS, "unset %s" % PASS)]
+    assert _load_hook()._rewrite_env_file(str(env_file), records) is True
+    assert env_file.read_text(encoding="utf-8") == (
+        real_marker + "\n" + foreign + "%s\nunset %s\n" % (_export(HOST, "new"), PASS))
+    assert _sourced(env_file, MARKER) == "real-marker"
+    assert _sourced(env_file, "OTHER") == "first\n%s\nunset %s\nlast" % (
+        _export(MARKER, "example"), PASS)
+
+
+def test_an_unclosed_quote_before_a_large_suffix_is_read_in_one_pass(tmp_path, monkeypatch):
+    # an interrupted legacy append leaves an open quote; everything after it is one statement,
+    # parsed at most once, never re-parsed one line longer each time
+    env_file = tmp_path / "env.sh"
+    seed = "export %s='torn\n" % COPY + "".join(
+        "%s\n" % _export(HOST, "v%d" % i) for i in range(3000))
+    env_file.write_text(seed, encoding="utf-8")
+    mod = _load_hook()
+    calls = []
+    real_split = shlex.split
+
+    def counting_split(text, *args, **kwargs):
+        calls.append(len(text))
+        return real_split(text, *args, **kwargs)
+
+    with monkeypatch.context() as counting:
+        counting.setattr(mod.shlex, "split", counting_split)
+        assert mod._rewrite_env_file(str(env_file), [(HOST, _export(HOST, "new"))]) is True
+    assert len(calls) <= 1
+    assert env_file.read_text(encoding="utf-8") == seed + _export(HOST, "new") + "\n"
+
+
+def test_a_new_unset_keeps_the_place_of_the_first_one(tmp_path):
+    # the unset must still run before every statement that followed it, so the replacement takes
+    # the first unset's place instead of moving after those statements
+    env_file = tmp_path / "env.sh"
+    env_file.write_text("unset %s\nexport HELPER=reads-env\nunset %s\n# tail\n" % (PASS, PASS),
+                        encoding="utf-8")
+    records = [(PASS, "unset %s" % PASS), (MARKER, _export(MARKER, "m"))]
+    assert _load_hook()._rewrite_env_file(str(env_file), records) is True
+    assert env_file.read_text(encoding="utf-8") == (
+        "unset %s\nexport HELPER=reads-env\n# tail\n%s\n" % (PASS, _export(MARKER, "m")))
+
+
+def test_a_failed_scrub_says_so_and_the_section_names_the_visible_pass(tmp_path, monkeypatch, capsys):
+    env_file = tmp_path / "env.sh"
+    env_file.write_bytes(b"# keep\n")
+    monkeypatch.setenv("CLAUDE_ENV_FILE", str(env_file))
+    mod = _load_hook()
+    monkeypatch.setattr(mod, "_rewrite_env_file", lambda *_a, **_k: False)
+    refused = {"action": "refused", "reason": "pass-can-renew"}
+    assert mod._scrub_pass_env(refused) is False
+    assert "could not scrub pass env" in capsys.readouterr().err
+    section = mod._append_reviewer_pass_section("boot", refused, None, scrubbed=False)
+    assert "could not be placed (pass-can-renew)" in section
+    assert "still visible to processes in this session" in section
+    assert "still visible" not in mod._append_reviewer_pass_section(
+        "boot", refused, None, scrubbed=True)
+    assert env_file.read_bytes() == b"# keep\n"
+
+
 def test_an_unencodable_record_is_false_and_the_file_is_unchanged(tmp_path):
     env_file = tmp_path / "env.sh"
     env_file.write_bytes(b"# keep\n")

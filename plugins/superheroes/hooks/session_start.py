@@ -172,22 +172,62 @@ def _owned_env_names():
     return owned
 
 
-def _export_record_end(lines, start, name):
-    """Index just past the physical lines of the `export NAME=` record that begins at
-    `lines[start]`, or None when no run of lines from `start` is one. A value `shlex.quote` wrapped
-    can span lines, so lines are joined (LF) until `shlex.split` returns exactly `export` and a
-    token starting `NAME=`. A parse that succeeds with more than two tokens can only gain tokens
-    from more lines, so it ends the search; a quote that never closes ends it at end of file."""
-    for end in range(start + 1, len(lines) + 1):
-        text = b"\n".join(lines[start:end]).decode("utf-8", errors="surrogateescape")
+def _statement_spans(lines):
+    """(start, end) index pairs of the shell statements the physical `lines` (bytes, no LF) make,
+    found in one pass. A statement runs on past a line that ends inside a single- or double-quoted
+    string or on an unquoted trailing backslash, so a line inside another statement's quoted value
+    is never read as a statement of its own. A `#` that starts a word outside quotes ends that
+    line's scan. A statement still open at end of file runs to the end. Here-documents are not
+    followed; the hook never writes one."""
+    spans, start = [], 0
+    single = double = False
+    for index, raw in enumerate(lines):
+        text = raw.decode("utf-8", errors="surrogateescape")
+        escaped = False
+        for pos, ch in enumerate(text):
+            if single:
+                single = ch != "'"
+            elif escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif double:
+                double = ch != '"'
+            elif ch == "'":
+                single = True
+            elif ch == '"':
+                double = True
+            elif ch == "#" and (pos == 0 or text[pos - 1] in " \t;&|()"):
+                break
+        if not (single or double or escaped):
+            spans.append((start, index + 1))
+            start = index + 1
+    if start < len(lines):
+        spans.append((start, len(lines)))
+    return spans
+
+
+def _owned_statement(text, owned):
+    """The owned name whose record `text` (one whole statement) is, or None. A record is only the
+    exact text this hook writes: `unset NAME`, or `export NAME=` followed by `shlex.quote` of its
+    value, so a statement carrying anything more (a second command after `;`, a comment) is
+    foreign."""
+    for name, kind in owned.items():
+        if kind == "unset":
+            if text == "unset " + name:
+                return name
+            continue
+        prefix = "export %s=" % name
+        if not text.startswith(prefix):
+            continue
         try:
             tokens = shlex.split(text)
         except ValueError:
-            continue
-        if len(tokens) == 2 and tokens[0] == "export" and tokens[1].startswith(name + "="):
-            return end
-        if len(tokens) > 2:
             return None
+        if (len(tokens) == 2 and tokens[0] == "export" and tokens[1].startswith(name + "=")
+                and text == prefix + shlex.quote(tokens[1][len(name) + 1:])):
+            return name
+        return None
     return None
 
 
@@ -195,7 +235,9 @@ def _rewrite_env_file(env_file, records):
     """Install `records`, an ordered list of `(name, line)` (the line without its newline), as the
     newest copy of each name in `env_file` (#2679). Every record of a name written now is dropped,
     only the last record of an owned name not written now is kept, and every byte the hook does not
-    own is kept in place; the new records follow. The result is built beside the target and renamed
+    own is kept in place; the new records follow, except that a new `unset` takes the place of the
+    first `unset` of its name, so it still runs before every statement that followed that one. The
+    result is built beside the target and renamed
     over it, so the file is never left partly written, and there is no append fallback: on any
     failure the old file stays as it was. True when the new file is in place. Never raises.
 
@@ -204,7 +246,7 @@ def _rewrite_env_file(env_file, records):
     tmp = None
     try:
         owned = _owned_env_names()
-        new_block = b"".join(line.encode("utf-8") + b"\n" for _name, line in records)
+        new_lines = [(name, line.encode("utf-8") + b"\n") for name, line in records]
         written = {name for name, _line in records}
         target = os.path.realpath(env_file)
         try:
@@ -226,31 +268,29 @@ def _rewrite_env_file(env_file, records):
         unterminated = tail != b""
         if unterminated:
             lines.append(tail)
-        # (owned name or None, the record's bytes with its line ending)
+        # (owned name or None, the statement's bytes with its line ending)
         entries = []
-        index = 0
-        while index < len(lines):
-            found, end = None, index + 1
-            for name, kind in owned.items():
-                if kind == "unset":
-                    if lines[index] == b"unset " + name.encode("utf-8"):
-                        found = name
-                elif lines[index].startswith(("export %s=" % name).encode("utf-8")):
-                    stop = _export_record_end(lines, index, name)
-                    if stop is not None:
-                        found, end = name, stop
-                if found is not None:
-                    break
+        for start, end in _statement_spans(lines):
+            data = b"\n".join(lines[start:end])
+            name = _owned_statement(data.decode("utf-8", errors="surrogateescape"), owned)
             ending = b"" if (unterminated and end == len(lines)) else b"\n"
-            entries.append((found, b"\n".join(lines[index:end]) + ending))
-            index = end
+            entries.append((name, data + ending))
         last = {name: pos for pos, (name, _data) in enumerate(entries) if name is not None}
-        body = b"".join(
-            data for pos, (name, data) in enumerate(entries)
-            if name is None or (name not in written and last[name] == pos))
+        first_unset = {}
+        for pos, (name, _data) in enumerate(entries):
+            if name in written and owned.get(name) == "unset":
+                first_unset.setdefault(name, pos)
+        placed = {pos: name for name, pos in first_unset.items()}
+        parts = []
+        for pos, (name, data) in enumerate(entries):
+            if name is None or (name not in written and last[name] == pos):
+                parts.append(data)
+            elif pos in placed:
+                parts.extend(line for n, line in new_lines if n == placed[pos])
+        body = b"".join(parts)
         if body and not body.endswith(b"\n"):
             body += b"\n"
-        out = body + new_block
+        out = body + b"".join(line for name, line in new_lines if name not in first_unset)
 
         folder, base = os.path.split(target)
         fd, tmp = tempfile.mkstemp(dir=folder, prefix="." + base + ".", suffix=".tmp")
@@ -340,7 +380,11 @@ def _scrub_pass_env(result):
         if marker:
             records.append((cloud_pass.PASS_MARKER_ENV,
                             "export %s=%s" % (cloud_pass.PASS_MARKER_ENV, shlex.quote(marker))))
-        return _rewrite_env_file(env_file, records)
+        scrubbed = _rewrite_env_file(env_file, records)
+        if not scrubbed:
+            sys.stderr.write("superheroes session_start: could not scrub pass env "
+                             "(the environment file was not rewritten)\n")
+        return scrubbed
     except Exception as exc:
         sys.stderr.write("superheroes session_start: could not scrub pass env (%s)\n"
                          % type(exc).__name__)
@@ -421,6 +465,8 @@ def _append_reviewer_pass_section(boot, result, raised, scrubbed=True):
         reason = result.get("reason")
     line = ("The reviewer pass could not be placed (%s), so review seats cannot run here until a "
             "fresh pass is pasted into the environment's variables." % reason)
+    if raised is None and not scrubbed:
+        line += " The pass is still visible to processes in this session (its variable stayed set)."
     return boot + "\n\n### Reviewer pass\n" + line
 
 
