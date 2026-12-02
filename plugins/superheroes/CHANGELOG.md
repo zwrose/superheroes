@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.52.2](https://github.com/zwrose/superheroes/compare/superheroes-v0.52.1...superheroes-v0.52.2) (2026-12-02)
+
+
+### Bug Fixes
+
+* **superheroes:** the session start hook writes its environment lines once ([#2680](https://github.com/zwrose/superheroes/issues/2680)) ([035c734](https://github.com/zwrose/superheroes/commit/035c734bc748552c229127b625e4e3539c3b843b))
+
 ## [0.52.1](https://github.com/zwrose/superheroes/compare/superheroes-v0.52.0...superheroes-v0.52.1) (2026-11-26)
 
 
