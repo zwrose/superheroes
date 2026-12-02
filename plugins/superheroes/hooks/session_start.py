@@ -15,7 +15,8 @@ the MEMORY.md head on all spawn paths (probe-verified #627 F1, Claude Code
 FIRST and UNCONDITIONALLY; it must NOT be gated behind a work-item lookup, or it
 would be suppressed on exactly the compacted-discovery path it exists for.
 
-When `CLAUDE_ENV_FILE` is set, appends three exports on every start (best-effort, never raises):
+When `CLAUDE_ENV_FILE` is set, writes three exports on every start, replacing the lines it wrote at
+earlier starts so the file holds one current copy of each (#2679) (best-effort, never raises):
 `SUPERHEROES_HOST_MODEL` from the payload (empty when it names none), and the session transcript's
 path and its byte size at this start (`SUPERHEROES_SESSION_TRANSCRIPT`,
 `SUPERHEROES_SESSION_TRANSCRIPT_FROM`), from which seat composition reads the model when the start
@@ -24,7 +25,8 @@ event named none (#2110). The hook never reads the transcript for a model itself
 **Start copy record (cloud only, #2612).** Run as a script in a cloud session
 (`CLAUDE_CODE_REMOTE=true`), the hook installs an audit hook before its first plugin import. It notes
 each plugin file it opens, the moment it opens it, with the real folder the plugin link points to
-then, and ends by appending one `SUPERHEROES_START_COPY` export to `CLAUDE_ENV_FILE`: a JSON record
+then, and ends by writing one `SUPERHEROES_START_COPY` export to `CLAUDE_ENV_FILE`, replacing the line
+it wrote at an earlier start so the file holds one current copy (#2679): a JSON record
 bound to the payload's session id. The cloud check reads it back, so it can fail a start part that
 was loaded from an older plugin copy than the release it expects. The hook's own part is credited only
 when its running code equals the file at the folder the link pointed to at the start. It opens nothing
@@ -34,7 +36,9 @@ import argparse
 import json
 import os
 import shlex
+import stat
 import sys
+import tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lib"))
 
@@ -153,8 +157,136 @@ def _unattributed(modules, link_root, state):
     return sorted(found)
 
 
+def _owned_env_names():
+    """{name: "export" | "unset"} for the records this hook writes to `CLAUDE_ENV_FILE`. When
+    `cloud_pass` cannot be imported, only the three host-model names are owned."""
+    owned = {host_model.HOST_MODEL_ENV: "export", host_model.TRANSCRIPT_ENV: "export",
+             host_model.TRANSCRIPT_FROM_ENV: "export"}
+    try:
+        import cloud_pass
+        extra = {cloud_pass.PASS_ENV: "unset", cloud_pass.PASS_MARKER_ENV: "export",
+                 cloud_pass.START_COPY_ENV: "export"}
+        owned.update(extra)
+    except Exception:
+        pass
+    return owned
+
+
+def _owned_line(text, owned):
+    """The owned name whose record the one physical line `text` is, or None. A record is only the
+    exact line this hook writes: `unset NAME`, or `export NAME=` followed by `shlex.quote` of its
+    value, so a line carrying anything more (a second command after `;`, a comment) is not one. No
+    lexer runs: the quoted form is undone by hand and quoted again, in linear time."""
+    for name, kind in owned.items():
+        if kind == "unset":
+            if text == "unset " + name:
+                return name
+            continue
+        prefix = "export %s=" % name
+        if not text.startswith(prefix):
+            continue
+        rest = text[len(prefix):]
+        value = rest
+        if len(rest) >= 2 and rest[0] == "'" and rest[-1] == "'":
+            value = rest[1:-1].replace("'\"'\"'", "'")
+        return name if shlex.quote(value) == rest else None
+    return None
+
+
+def _rewrite_env_file(env_file, records):
+    """Install `records`, an ordered list of `(name, line)` (one line, without its newline), as the
+    newest copy of each name in `env_file` (#2679). The file is never read as shell: it is whole
+    physical lines, split on LF only. A line is this hook's own only when it is byte for byte a
+    record this hook writes for a name it owns now (`_owned_line`); every other line is kept as it
+    is, in order. At each write every line the hook recognizes is removed wherever it stands, and
+    one current record per name is written: unset records before the kept lines, export records
+    after them. A name this write does not write keeps the last record the file held for it. One
+    path serves a file an earlier release grew and a file this release wrote, and because the rule
+    that recognizes a line is the rule that removes it, the file cannot grow across starts. The
+    result is built beside the target and renamed over it, so the file is never left partly
+    written, and there is no append fallback: on any failure the old file stays as it was. True
+    when the new file is in place. Never raises.
+
+    The host gives each hook its own env file, so this hook is the file's only writer and no lock
+    is taken; a line from another writer that is byte-identical to one of the hook's records
+    counts as the hook's."""
+    tmp = None
+    try:
+        owned = _owned_env_names()
+        new_lines = [(name, line.encode("utf-8")) for name, line in records]
+        if any(b"\n" in line or b"\r" in line for _name, line in new_lines):
+            # the file is read line by line; no value this hook writes holds a line break
+            return False
+        target = os.path.realpath(env_file)
+        try:
+            old_stat = os.stat(target)
+        except FileNotFoundError:
+            old_stat = None
+        old = b""
+        if old_stat is not None:
+            if not stat.S_ISREG(old_stat.st_mode):
+                return False
+            # an unwritable file keeps its bytes: fail here, before anything is built
+            open(target, "r+b").close()
+            with open(target, "rb") as fh:
+                old = fh.read()
+
+        lines = old.split(b"\n")
+        # the text after the last LF; empty when the file ends with one
+        if lines[-1] == b"":
+            lines.pop()
+        kept = []
+        current = {}
+        for line in lines:
+            name = _owned_line(line.decode("utf-8", errors="surrogateescape"), owned)
+            if name is None:
+                kept.append(line)
+            else:
+                current[name] = line
+        current.update(new_lines)
+        unset_names = {name for name in current if current[name].startswith(b"unset ")}
+        unset_order = [name for name in owned if name in unset_names]
+        unset_order += [name for name in current if name in unset_names and name not in unset_order]
+        export_order = [name for name in owned if name in current and name not in unset_names]
+        export_order += [name for name in current
+                         if name not in unset_names and name not in export_order]
+        unset_records = [current[name] for name in unset_order]
+        export_records = [current[name] for name in export_order]
+        # a last kept line that had no LF gets one
+        out = b"".join(line + b"\n" for line in unset_records + kept + export_records)
+
+        folder, base = os.path.split(target)
+        fd, tmp = tempfile.mkstemp(dir=folder, prefix="." + base + ".", suffix=".tmp")
+        try:
+            fh = os.fdopen(fd, "wb")
+        except Exception:
+            os.close(fd)
+            raise
+        with fh:
+            fh.write(out)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if old_stat is not None:
+            mode = old_stat.st_mode & 0o7777
+        else:
+            umask = os.umask(0)
+            os.umask(umask)
+            mode = 0o666 & ~umask
+        os.chmod(tmp, mode)
+        os.replace(tmp, target)
+        tmp = None
+        return True
+    except Exception:
+        if tmp is not None:
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+        return False
+
+
 def _write_start_copy(session_id):
-    """Append the start copy record to `CLAUDE_ENV_FILE`. Best-effort, never raises. It acts only
+    """Write the start copy record to `CLAUDE_ENV_FILE`. Best-effort, never raises. It acts only
     when the recorder is installed, the env file is set and the session id is a non-empty string.
     Recording stops first, so the check's own read of the hook file credits nothing; the hook's own
     part is then set from the comparison of its running code alone."""
@@ -176,8 +308,10 @@ def _write_start_copy(session_id):
                   "parts": {part: sorted(indexes) for part, indexes in state["parts"].items()},
                   "unattributed": _unattributed(list(sys.modules.values()), _LINK_ROOT, state)}
         line = json.dumps(record, sort_keys=True, separators=(",", ":"))
-        with open(env_file, "a", encoding="utf-8") as fh:
-            fh.write("export %s=%s\n" % (cloud_pass.START_COPY_ENV, shlex.quote(line)))
+        if not _rewrite_env_file(env_file, [(cloud_pass.START_COPY_ENV, "export %s=%s" % (
+                cloud_pass.START_COPY_ENV, shlex.quote(line)))]):
+            sys.stderr.write("superheroes session_start: could not write start copy env "
+                             "(the environment file was not rewritten)\n")
     except Exception:
         pass
 
@@ -187,15 +321,16 @@ def _write_host_model_env(value, transcript, transcript_from):
     if not env_file:
         return
     try:
-        with open(env_file, "a", encoding="utf-8") as fh:
-            for name, val in ((host_model.HOST_MODEL_ENV, value),
-                              (host_model.TRANSCRIPT_ENV, transcript),
-                              (host_model.TRANSCRIPT_FROM_ENV, transcript_from)):
-                fh.write("export %s=%s\n" % (name, shlex.quote(val)))
-    except (OSError, UnicodeEncodeError) as exc:
-        sys.stderr.write(
-            "superheroes session_start: could not write host model env (%s)\n"
-            % type(exc).__name__)
+        records = [(name, "export %s=%s" % (name, shlex.quote(val)))
+                   for name, val in ((host_model.HOST_MODEL_ENV, value),
+                                     (host_model.TRANSCRIPT_ENV, transcript),
+                                     (host_model.TRANSCRIPT_FROM_ENV, transcript_from))]
+        written = _rewrite_env_file(env_file, records)
+    except Exception:
+        written = False
+    if not written:
+        sys.stderr.write("superheroes session_start: could not write host model env "
+                         "(the environment file was not rewritten)\n")
 
 
 def _scrub_pass_env(result):
@@ -207,11 +342,15 @@ def _scrub_pass_env(result):
         marker = cloud_pass.pass_marker() if result.get("action") == "placed" else None
         if not env_file or result.get("reason") == "not-a-cloud-session":
             return False
-        with open(env_file, "a", encoding="utf-8") as fh:
-            fh.write("unset %s\n" % cloud_pass.PASS_ENV)
-            if marker:
-                fh.write("export %s=%s\n" % (cloud_pass.PASS_MARKER_ENV, shlex.quote(marker)))
-        return True
+        records = [(cloud_pass.PASS_ENV, "unset %s" % cloud_pass.PASS_ENV)]
+        if marker:
+            records.append((cloud_pass.PASS_MARKER_ENV,
+                            "export %s=%s" % (cloud_pass.PASS_MARKER_ENV, shlex.quote(marker))))
+        scrubbed = _rewrite_env_file(env_file, records)
+        if not scrubbed:
+            sys.stderr.write("superheroes session_start: could not scrub pass env "
+                             "(the environment file was not rewritten)\n")
+        return scrubbed
     except Exception as exc:
         sys.stderr.write("superheroes session_start: could not scrub pass env (%s)\n"
                          % type(exc).__name__)
@@ -292,6 +431,9 @@ def _append_reviewer_pass_section(boot, result, raised, scrubbed=True):
         reason = result.get("reason")
     line = ("The reviewer pass could not be placed (%s), so review seats cannot run here until a "
             "fresh pass is pasted into the environment's variables." % reason)
+    if not scrubbed:
+        line += (" The unset for the pass could not be written, so the pass may still be visible to "
+                 "processes in this session.")
     return boot + "\n\n### Reviewer pass\n" + line
 
 
@@ -339,7 +481,7 @@ def main():
         scrubbed = _scrub_pass_env(pass_result)
     except Exception as exc:
         pass_raised = type(exc).__name__
-        _scrub_pass_env({})
+        scrubbed = _scrub_pass_env({})
 
     boot = _bootstrap(cwd, transcript_path, args.host, source=source,
                       session_id=payload.get("session_id"))   # always-on, gated by nothing
