@@ -66,11 +66,11 @@ The three recognized kinds:
 
 2. **Receipt** — a live link to a review finding, incident record, bug report, or gate result.
 
-   *Example:* `Anchor (receipt): https://github.com/zwrose/superheroes/pull/581#issuecomment-1234567890`
+   *Example:* `Anchor (receipt): https://github.com/rosebits-dot-studio/superheroes/pull/581#issuecomment-1234567890`
 
 3. **Ruling** — an ISO date together with where the ruling was made.
 
-   *Example:* `Anchor (ruling): 2026-08-07 · owner ruling · https://github.com/zwrose/superheroes/issues/695#issuecomment-1234567890`
+   *Example:* `Anchor (ruling): 2026-08-07 · owner ruling · https://github.com/rosebits-dot-studio/superheroes/issues/695#issuecomment-1234567890`
 
    The location leg is a record a builder can follow — a permalink to a dated echo, or the
    owner's re-rule on the issue itself — never a bare venue name (see

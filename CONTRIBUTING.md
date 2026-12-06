@@ -102,7 +102,7 @@ Skills must work on both Claude Code and Codex. A few hard rules:
   Then use `${ROOT_DIR}` for all bundled-helper paths. Both hosts set the variable for plugin
   hooks (Codex as a compatibility alias of `PLUGIN_ROOT`); in skill text the model resolves it
   (CONVENTIONS §7.4), and in Bash commands it does not expand — that layer is tracked in
-  [#93](https://github.com/zwrose/superheroes/issues/93).
+  [#93](https://github.com/rosebits-dot-studio/superheroes/issues/93).
 - **Both `hosts/` maps must stay byte-identical to the repo-root canonical** —
   see RELEASING.md for the release checklist.
 

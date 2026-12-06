@@ -121,4 +121,4 @@ The lens object's `cost` dict is set on `CouplingLens` (`collectorSeconds`, `not
 
 The digest counters cover matrix drift (`matrixHash` over the full matrix — truncation via `MAX_MATRIX_CELLS` cannot hide drift) and grandfathered-debt trend via `excludedByReason` and `eligible`. While vocabulary is deferred, the surfaced counter stays 0 even when `eligible` edges exist in the digest — data only.
 
-**Known gap:** suppression count is not derivable from this lens. Ledger suppression happens in the sweep **after** `collect()` returns (`guardian_sweep.py` post-lens ledger filter) and is structurally not observable inside the lens — deferred to the ledger issue ([#539](https://github.com/zwrose/superheroes/issues/539)).
+**Known gap:** suppression count is not derivable from this lens. Ledger suppression happens in the sweep **after** `collect()` returns (`guardian_sweep.py` post-lens ledger filter) and is structurally not observable inside the lens — deferred to the ledger issue ([#539](https://github.com/rosebits-dot-studio/superheroes/issues/539)).

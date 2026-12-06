@@ -13,7 +13,7 @@ claim traces to a receipt the owner's advisor session can check from the PR alon
 One plugin, one install:
 
 ```
-/plugin marketplace add zwrose/superheroes
+/plugin marketplace add rosebits-dot-studio/superheroes
 /plugin install superheroes@superheroes
 ```
 
@@ -227,14 +227,14 @@ only the install command differs.
 **Claude Code** (existing flow):
 
 ```
-/plugin marketplace add zwrose/superheroes
+/plugin marketplace add rosebits-dot-studio/superheroes
 /plugin install superheroes@superheroes
 ```
 
 **Codex:**
 
 ```
-codex plugin marketplace add zwrose/superheroes
+codex plugin marketplace add rosebits-dot-studio/superheroes
 codex plugin add superheroes@superheroes
 ```
 

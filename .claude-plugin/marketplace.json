@@ -1,6 +1,6 @@
 {
   "name": "superheroes",
-  "owner": { "name": "zwrose" },
+  "owner": { "name": "rosebits-dot-studio" },
   "metadata": {
     "description": "A discipline layer for building software with AI sessions — roles, artifacts, and cross-vendor review that let a technical owner delegate to AI sessions and ship on evidence.",
     "version": "0.5.0"
