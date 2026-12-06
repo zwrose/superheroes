@@ -256,4 +256,4 @@ it merged. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
-[MIT](LICENSE) © Zach Rose
+[MIT](LICENSE) © Rosebits Studio LLC
