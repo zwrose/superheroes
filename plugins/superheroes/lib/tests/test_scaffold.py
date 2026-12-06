@@ -13,4 +13,4 @@ def test_manifest_is_valid_and_named_superheroes():
     # bumps this on every release, so pinning a specific value breaks releasability.
     assert re.fullmatch(r"\d+\.\d+\.\d+", m["version"]), m["version"]
     assert m["description"] and isinstance(m["description"], str)
-    assert m["author"]["name"] == "zwrose"
+    assert m["author"]["name"] == "rosebits-dot-studio"
