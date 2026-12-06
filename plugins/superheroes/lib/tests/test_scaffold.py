@@ -13,4 +13,6 @@ def test_manifest_is_valid_and_named_superheroes():
     # bumps this on every release, so pinning a specific value breaks releasability.
     assert re.fullmatch(r"\d+\.\d+\.\d+", m["version"]), m["version"]
     assert m["description"] and isinstance(m["description"], str)
-    assert m["author"]["name"] == "rosebits-dot-studio"
+    # The author is display metadata, not an identifier matched elsewhere: check its shape,
+    # not a frozen literal. validate_hosts.py keeps the Claude and Codex authors equal.
+    assert isinstance(m["author"]["name"], str) and m["author"]["name"].strip(), m["author"]
