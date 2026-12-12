@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.52.3](https://github.com/rosebits-dot-studio/superheroes/compare/superheroes-v0.52.2...superheroes-v0.52.3) (2026-12-12)
+
+
+### Chores
+
+* **superheroes:** name the new organization in install lines and manifests ([#2684](https://github.com/rosebits-dot-studio/superheroes/issues/2684)) ([cb3a66e](https://github.com/rosebits-dot-studio/superheroes/commit/cb3a66eef59a583e511b51a31b37c58c4c26e2ec))
+
 ## [0.52.2](https://github.com/zwrose/superheroes/compare/superheroes-v0.52.1...superheroes-v0.52.2) (2026-12-02)
 
 
